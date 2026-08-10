@@ -99,6 +99,30 @@ class _FallbackTileHandler(BaseHTTPRequestHandler):
         return
 
 
+class _MissingOverviewTileHandler(BaseHTTPRequestHandler):
+    requests = []
+
+    def do_GET(self):
+        self.requests.append(self.path)
+        if self.path in (
+            "/overview/11/2/4.png",
+            "/source/11/2/4.png",
+        ):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(OPAQUE_TILE)))
+        self.end_headers()
+        self.wfile.write(OPAQUE_TILE)
+
+    def log_message(self, *args):
+        return
+
+
 class _Canvas:
     def __init__(self):
         self.refresh_count = 0
@@ -275,6 +299,27 @@ class ZoomBehaviorTests(TestCase):
             ),
             10,
         )
+        self.assertEqual(
+            self.layers._layer_min_zoom(
+                {
+                    "tile_url": (
+                        "https://s.oldmaps.dp.ua/maps/test/"
+                        "Z{z}/{y}/{x}.png"
+                    ),
+                    "max_zoom": 17,
+                }
+            ),
+            13,
+        )
+        self.assertEqual(
+            self.layers._layer_min_zoom(
+                {
+                    "tile_url": "https://tiles.example.test/{z}/{x}/{y}.png",
+                    "max_zoom": 17,
+                }
+            ),
+            8,
+        )
 
     def test_downloaded_gpkg_keeps_gpkg_suffix_during_validation(self):
         local_gpkg = (
@@ -359,6 +404,50 @@ class ZoomBehaviorTests(TestCase):
             self.assertEqual(
                 proxy.server.get_tile_url(token, 12, 1, 2, template),
                 template,
+            )
+            proxy.server.mark_overview_failed(token, cooldown_seconds=60)
+            self.assertEqual(
+                proxy.server.get_tile_url(token, 8, 1, 2, template),
+                template,
+            )
+
+            supabase_template = "https://origin/supabase/{z}/{x}/{y}.png"
+            proxy.url_for(
+                supabase_template,
+                bounds={
+                    "zoom": 15,
+                    "tile_range": {
+                        "x_min": 18532,
+                        "x_max": 18734,
+                        "y_min": 11049,
+                        "y_max": 11334,
+                    },
+                    "overview_tile_url": (
+                        "https://aksdhgaczyemtajagiwb.supabase.co/"
+                        "storage/v1/object/public/oldmaps/maps/fonmig/"
+                        "{z}/{x}/{y}.png"
+                    ),
+                    "overview_max_zoom": 11,
+                },
+            )
+            supabase_token = next(
+                key
+                for key in proxy.server.layer_bounds
+                if key not in (token,)
+            )
+            self.assertEqual(
+                proxy.server.get_tile_url(
+                    supabase_token,
+                    8,
+                    145,
+                    87,
+                    supabase_template,
+                ),
+                (
+                    "https://aksdhgaczyemtajagiwb.supabase.co/"
+                    "storage/v1/object/public/oldmaps/maps/fonmig/"
+                    "8/87/145.png"
+                ),
             )
 
             incomplete_template = "https://origin/incomplete/{z}/{x}/{y}.png"
@@ -677,6 +766,71 @@ class ZoomBehaviorTests(TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_proxy_rejects_non_http_tile_templates(self):
+        proxy = OldMapsTileProxy(port=0)
+        try:
+            for tile_template in (
+                "file:///tmp/{z}/{x}/{y}.png",
+                "data:image/png;base64,AAAA",
+                "ftp://tiles.example.test/{z}/{x}/{y}.png",
+                "",
+            ):
+                with self.subTest(tile_template=tile_template):
+                    with self.assertRaises(ValueError):
+                        proxy.url_for(tile_template)
+            self.assertFalse(proxy.is_running)
+        finally:
+            proxy.stop()
+
+    def test_proxy_rejects_unregistered_tokens(self):
+        proxy = OldMapsTileProxy(port=0)
+        proxy.start()
+        try:
+            response = urllib.request.urlopen(
+                f"{proxy.base_url}/unregistered/8/1/2.png",
+                timeout=10,
+            ).read()
+            self.assertEqual(response, tile_proxy_module.TRANSPARENT_TILE)
+        finally:
+            proxy.stop()
+
+    def test_proxy_registers_legacy_tokens_for_saved_project_layers(self):
+        _TileHandler.requests = []
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _TileHandler)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        proxy = OldMapsTileProxy(port=0)
+        try:
+            template = (
+                f"http://127.0.0.1:{upstream.server_address[1]}/"
+                "{z}/{x}/{y}.png"
+            )
+            proxy.register_existing_template(template)
+            legacy_token = tile_proxy_module._tile_template_token(
+                template,
+                "2",
+            )
+            legacy_url = (
+                f"{proxy.base_url}/{legacy_token}/13/4779/2784.png"
+            )
+
+            with TemporaryDirectory() as cache_dir, patch.object(
+                tile_proxy_module,
+                "remote_cache_dir",
+                return_value=Path(cache_dir),
+            ):
+                response = urllib.request.urlopen(
+                    legacy_url,
+                    timeout=10,
+                ).read()
+
+            self.assertEqual(response, OPAQUE_TILE)
+            self.assertEqual(_TileHandler.requests, ["/13/4779/2784.png"])
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+
     def test_proxy_uses_cached_overview_when_source_replaces_preview_with_blank(self):
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), _FallbackTileHandler)
         thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -739,6 +893,81 @@ class ZoomBehaviorTests(TestCase):
                                 for path in _FallbackTileHandler.requests
                             )
                         )
+        finally:
+            proxy.stop()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_missing_overview_tile_uses_remote_ancestor_without_disabling_layer(self):
+        _MissingOverviewTileHandler.requests = []
+        upstream = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            _MissingOverviewTileHandler,
+        )
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        proxy = OldMapsTileProxy(port=0)
+        try:
+            port = upstream.server_address[1]
+            source_template = (
+                f"http://127.0.0.1:{port}/source/{{z}}/{{x}}/{{y}}.png"
+            )
+            bounds = {
+                "zoom": 13,
+                "tile_range": {
+                    "x_min": 8,
+                    "x_max": 15,
+                    "y_min": 16,
+                    "y_max": 19,
+                },
+                "overview_tile_url": (
+                    f"http://127.0.0.1:{port}/overview/"
+                    "{z}/{x}/{y}.png"
+                ),
+                "overview_max_zoom": 11,
+            }
+
+            with TemporaryDirectory() as cache_dir, patch.object(
+                tile_proxy_module,
+                "remote_cache_dir",
+                return_value=Path(cache_dir),
+            ):
+                proxy_template = proxy.url_for(source_template, bounds=bounds)
+                missing_url = (
+                    proxy_template.replace("{z}", "11")
+                    .replace("{x}", "2")
+                    .replace("{y}", "4")
+                )
+                sibling_url = (
+                    proxy_template.replace("{z}", "11")
+                    .replace("{x}", "3")
+                    .replace("{y}", "4")
+                )
+
+                missing_tile = urllib.request.urlopen(
+                    missing_url,
+                    timeout=10,
+                ).read()
+                sibling_tile = urllib.request.urlopen(
+                    sibling_url,
+                    timeout=10,
+                ).read()
+
+            missing_image = tile_proxy_module.QImage.fromData(missing_tile)
+            self.assertFalse(missing_image.isNull())
+            self.assertGreater(
+                missing_image.pixelColor(128, 128).alpha(),
+                0,
+            )
+            self.assertEqual(sibling_tile, OPAQUE_TILE)
+            self.assertIn(
+                "/overview/10/1/2.png",
+                _MissingOverviewTileHandler.requests,
+            )
+            self.assertIn(
+                "/overview/11/3/4.png",
+                _MissingOverviewTileHandler.requests,
+            )
         finally:
             proxy.stop()
             upstream.shutdown()

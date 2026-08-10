@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from pathlib import Path
 
-from qgis.core import QgsApplication
+from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject
 from qgis.PyQt.QtCore import QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QStyle
@@ -14,11 +14,13 @@ from .dock.assets import (
     remote_cache_dir,
     remote_cache_size,
 )
+from .dock.constants import OLDMAPS_LOG_TAG
 from .oldmaps_dock import OldMapsDockWidget
 from .tile_proxy import OldMapsTileProxy
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 ICON_PATH = PLUGIN_DIR / "icons" / "oldmaps.svg"
+QGIS_WARNING = get_enum(Qgis, "Warning", "MessageLevel")
 
 
 class OldMapsPlugin:
@@ -33,9 +35,14 @@ class OldMapsPlugin:
         self.tile_proxy = OldMapsTileProxy()
         self._cached_cache_size_text = None
         self._cache_size_calc_thread = None
+        self._project_layers_connected = False
 
     def initGui(self):
         self.tile_proxy.start()
+        project = QgsProject.instance()
+        project.layersAdded.connect(self._register_project_tile_templates)
+        self._project_layers_connected = True
+        self._register_project_tile_templates(project.mapLayers().values())
         icon = QIcon(str(ICON_PATH))
 
         self.action = QAction(icon, "OldMaps", self.iface.mainWindow())
@@ -92,6 +99,15 @@ class OldMapsPlugin:
             self.plugin_menu = None
 
     def unload(self):
+        if self._project_layers_connected:
+            try:
+                QgsProject.instance().layersAdded.disconnect(
+                    self._register_project_tile_templates
+                )
+            except (RuntimeError, TypeError):
+                self._project_layers_connected = False
+            self._project_layers_connected = False
+
         if self.plugin_menu is not None:
             try:
                 self.plugin_menu.aboutToShow.disconnect(
@@ -144,6 +160,22 @@ class OldMapsPlugin:
             self.dock = None
 
         self.tile_proxy.stop()
+
+    def _register_project_tile_templates(self, layers):
+        for layer in layers:
+            tile_url = str(
+                layer.customProperty("oldmaps:tile_url", "") or ""
+            ).strip()
+            if not tile_url:
+                continue
+            try:
+                self.tile_proxy.register_existing_template(tile_url)
+            except ValueError as exc:
+                QgsMessageLog.logMessage(
+                    f"Saved OldMaps tile URL rejected: {exc}",
+                    OLDMAPS_LOG_TAG,
+                    QGIS_WARNING,
+                )
 
     def _toggle_dock(self, checked):
         if checked:
@@ -232,8 +264,12 @@ class OldMapsPlugin:
             size_text = format_cache_size(size_bytes)
             self._cached_cache_size_text = size_text
             QTimer.singleShot(0, self._on_cache_size_calculated)
-        except Exception:
-            pass
+        except Exception as exc:
+            QgsMessageLog.logMessage(
+                f"Cache size calculation failed: {exc}",
+                OLDMAPS_LOG_TAG,
+                QGIS_WARNING,
+            )
 
     def _on_cache_size_calculated(self):
         if self.clear_cache_action is not None and self._cached_cache_size_text is not None:

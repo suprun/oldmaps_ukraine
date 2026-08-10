@@ -28,25 +28,21 @@ from .qt_compat import get_enum
 REFERER = "https://oldmaps.com.ua"
 USER_AGENT = "Mozilla/5.0 (compatible; OldMapsQgisPlugin/0.1; +https://oldmaps.com.ua)"
 DEFAULT_PORT = 48731
-TILE_PROXY_CACHE_VERSION = "2"
+TILE_PROXY_CACHE_VERSION = "3"
+LEGACY_TILE_PROXY_CACHE_VERSIONS = (None, "1", "2")
 SUCCESS_CACHE_SECONDS = 86400
 FALLBACK_CACHE_SECONDS = 5
 MISSING_CACHE_TTL_SECONDS = 120
 MAX_REMOTE_WORKERS = 16
 MAX_POOL_WORKERS = 32
-<<<<<<< HEAD
 REMOTE_CONNECT_TIMEOUT = 3
 REMOTE_READ_TIMEOUT = 12
 REMOTE_WORKER_WAIT_SECONDS = 1.5
 RETRY_COUNT = 1
-=======
-REMOTE_CONNECT_TIMEOUT = 1.5
-REMOTE_READ_TIMEOUT = 2.5
-REMOTE_WORKER_WAIT_SECONDS = 0.3
-RETRY_COUNT = 0
->>>>>>> 743ce0b9b0d4beb9142eece746cf7031cc3003d4
 LRU_MAX_ITEMS = 2048
 SMALL_TILE_INSPECTION_BYTES = 4096
+MISSING_TILE_HTTP_CODES = (400, 403, 404)
+ALLOWED_REMOTE_SCHEMES = ("http", "https")
 DEBUG_LOG_ENABLED = os.environ.get("OLDMAPS_TILE_PROXY_DEBUG", "").lower() in (
     "1",
     "true",
@@ -54,6 +50,8 @@ DEBUG_LOG_ENABLED = os.environ.get("OLDMAPS_TILE_PROXY_DEBUG", "").lower() in (
     "on",
 )
 LOG_TAG = "OldMaps tile proxy"
+SUPABASE_STORAGE_HOST = "aksdhgaczyemtajagiwb.supabase.co"
+SUPABASE_MAPS_PATH = "/storage/v1/object/public/oldmaps/maps/"
 QIMAGE_FORMAT_RGBA8888 = get_enum(QImage, "Format_RGBA8888", "Format")
 QIODEVICE_WRITE_ONLY = get_enum(QIODevice, "WriteOnly", "OpenModeFlag")
 QT_IGNORE_ASPECT_RATIO = get_enum(Qt, "IgnoreAspectRatio", "AspectRatioMode")
@@ -71,7 +69,11 @@ def _debug_log(message):
     try:
         from qgis.core import Qgis, QgsMessageLog
 
-        QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Info)
+        QgsMessageLog.logMessage(
+            message,
+            LOG_TAG,
+            get_enum(Qgis, "Info", "MessageLevel"),
+        )
     except Exception:
         print(f"{LOG_TAG}: {message}")
 
@@ -154,6 +156,44 @@ def _crop_ancestor_tile(content, zoom_delta, target_x, target_y):
     finally:
         buffer.close()
     return bytes(output)
+
+
+def _normalized_overview_url(overview_url):
+    parsed_url = urllib.parse.urlsplit(overview_url)
+    if (
+        parsed_url.hostname == SUPABASE_STORAGE_HOST
+        and parsed_url.path.startswith(SUPABASE_MAPS_PATH)
+    ):
+        return overview_url.replace(
+            "/{z}/{x}/{y}",
+            "/{z}/{y}/{x}",
+            1,
+        )
+    return overview_url
+
+
+def _is_allowed_remote_url(url):
+    try:
+        parsed_url = urllib.parse.urlsplit(str(url or "").strip())
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed_url.scheme.casefold() in ALLOWED_REMOTE_SCHEMES
+        and bool(parsed_url.hostname)
+    )
+
+
+def _tile_template_token(tile_template, cache_version):
+    token_value = (
+        tile_template
+        if cache_version is None
+        else f"{cache_version}\n{tile_template}"
+    )
+    return (
+        base64.urlsafe_b64encode(token_value.encode("utf-8"))
+        .decode("ascii")
+        .rstrip("=")
+    )
 
 
 def _tile_cache_path(token, z, x, y):
@@ -243,19 +283,38 @@ class OldMapsTileProxy:
         self.thread = None
 
     def url_for(self, tile_template, bounds=None):
+        tile_template = str(tile_template or "").strip()
+        if not _is_allowed_remote_url(tile_template):
+            raise ValueError("OldMaps tile proxy only accepts HTTP(S) URLs")
+
         if self.server is None:
             self.start()
 
-        token_value = f"{TILE_PROXY_CACHE_VERSION}\n{tile_template}"
-        token = (
-            base64.urlsafe_b64encode(token_value.encode("utf-8"))
-            .decode("ascii")
-            .rstrip("=")
+        token = _tile_template_token(
+            tile_template,
+            TILE_PROXY_CACHE_VERSION,
         )
-        if bounds and self.server is not None:
-            self.server.register_bounds(token, bounds)
+        if self.server is not None:
+            self.server.register_template(token, tile_template)
+            if bounds:
+                self.server.register_bounds(token, bounds)
 
         return f"{self.base_url}/{token}/{{z}}/{{x}}/{{y}}.png"
+
+    def register_existing_template(self, tile_template):
+        tile_template = str(tile_template or "").strip()
+        if not _is_allowed_remote_url(tile_template):
+            raise ValueError("OldMaps tile proxy only accepts HTTP(S) URLs")
+
+        if self.server is None:
+            self.start()
+
+        cache_versions = (
+            TILE_PROXY_CACHE_VERSION,
+        ) + LEGACY_TILE_PROXY_CACHE_VERSIONS
+        for cache_version in cache_versions:
+            token = _tile_template_token(tile_template, cache_version)
+            self.server.register_template(token, tile_template)
 
 
 class _OldMapsProxyServer(HTTPServer):
@@ -270,6 +329,7 @@ class _OldMapsProxyServer(HTTPServer):
         super().__init__(*args, **kwargs)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_POOL_WORKERS)
         self.layer_bounds = {}
+        self.layer_templates = {}
         self._bounds_lock = threading.Lock()
         self.tile_lru = _TileLRUCache(LRU_MAX_ITEMS)
 
@@ -327,24 +387,92 @@ class _OldMapsProxyServer(HTTPServer):
         with self._bounds_lock:
             self.layer_bounds[token] = bounds_copy
 
-<<<<<<< HEAD
+    def register_template(self, token, tile_template):
+        if not _is_allowed_remote_url(tile_template):
+            raise ValueError("OldMaps tile proxy only accepts HTTP(S) URLs")
+        with self._bounds_lock:
+            self.layer_templates[token] = tile_template
+
+    def registered_template(self, token):
+        with self._bounds_lock:
+            return self.layer_templates.get(token)
+
     def _overview_config(self, bounds):
-        if not LOAD_SUPABASE_OVERVIEW_TILES or not isinstance(bounds, dict):
+        if not LOAD_SERVER_OVERVIEW_TILES or not isinstance(bounds, dict):
             return None
 
-        overview_url = str(bounds.get("overview_tile_url") or "").strip()
+        overview_url = _normalized_overview_url(
+            str(bounds.get("overview_tile_url") or "").strip()
+        )
         try:
             overview_max_z = int(float(bounds.get("overview_max_zoom")))
         except (TypeError, ValueError):
             return None
 
-        if not overview_url or overview_max_z < PROXY_MIN_TILE_ZOOM:
+        if (
+            not _is_allowed_remote_url(overview_url)
+            or overview_max_z < PROXY_MIN_TILE_ZOOM
+        ):
             return None
         return overview_url, overview_max_z
+
+    def mark_overview_failed(self, token, cooldown_seconds=300):
+        with self._bounds_lock:
+            bounds = self.layer_bounds.get(token)
+            if bounds and isinstance(bounds, dict):
+                bounds["overview_disabled_until"] = (
+                    time.time() + cooldown_seconds
+                )
 
     def _bounds_for_token(self, token):
         with self._bounds_lock:
             return self.layer_bounds.get(token)
+
+    def overview_fallback_candidates(self, token, z, x, y):
+        bounds = self._bounds_for_token(token)
+        overview_config = self._overview_config(bounds)
+        if overview_config is None:
+            return []
+
+        try:
+            disabled_until = float(
+                bounds.get("overview_disabled_until") or 0
+            )
+            target_z = int(z)
+            target_x = int(x)
+            target_y = int(y)
+        except (AttributeError, TypeError, ValueError):
+            return []
+
+        if time.time() < disabled_until:
+            return []
+
+        overview_url, overview_max_z = overview_config
+        first_ancestor_z = min(target_z - 1, overview_max_z)
+        candidates = []
+        for ancestor_z in range(
+            first_ancestor_z,
+            PROXY_MIN_TILE_ZOOM - 1,
+            -1,
+        ):
+            zoom_delta = target_z - ancestor_z
+            ancestor_x = target_x >> zoom_delta
+            ancestor_y = target_y >> zoom_delta
+            ancestor_url = (
+                overview_url.replace("{z}", str(ancestor_z))
+                .replace("{x}", str(ancestor_x))
+                .replace("{y}", str(ancestor_y))
+            )
+            candidates.append(
+                (
+                    ancestor_z,
+                    ancestor_x,
+                    ancestor_y,
+                    zoom_delta,
+                    ancestor_url,
+                )
+            )
+        return candidates
 
     def _cached_tile(self, token, z, x, y):
         cache_key = (token, str(z), str(x), str(y))
@@ -433,26 +561,16 @@ class _OldMapsProxyServer(HTTPServer):
 
         overview_config = self._overview_config(bounds)
         if overview_config is not None:
-            overview_url, overview_max_z = overview_config
-=======
-    def mark_overview_failed(self, token, cooldown_seconds=300):
-        with self._bounds_lock:
-            bounds = self.layer_bounds.get(token)
-            if bounds and isinstance(bounds, dict):
-                bounds["overview_disabled_until"] = time.time() + cooldown_seconds
-
-    def get_tile_url(self, token, z, x, y, default_remote_url):
-        with self._bounds_lock:
-            bounds = self.layer_bounds.get(token)
-
-        if LOAD_SERVER_OVERVIEW_TILES and bounds and isinstance(bounds, dict):
-            disabled_until = bounds.get("overview_disabled_until", 0)
+            try:
+                disabled_until = float(
+                    bounds.get("overview_disabled_until") or 0
+                )
+            except (AttributeError, TypeError, ValueError):
+                disabled_until = 0
             if time.time() < disabled_until:
                 return default_remote_url
 
-            overview_url = bounds.get("overview_tile_url")
-            overview_max_z = bounds.get("overview_max_zoom")
->>>>>>> 743ce0b9b0d4beb9142eece746cf7031cc3003d4
+            overview_url, overview_max_z = overview_config
             try:
                 z_val = int(z)
                 if z_val <= overview_max_z:
@@ -630,15 +748,27 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
                 content, content_type, status = self._fetch_remote_tile(request, fetch_url)
             except Exception as exc:
                 if is_overview:
-                    _debug_log(f"OVERVIEW FAIL ({type(exc).__name__}: {exc}), falling back to direct tile_url: {remote_url}")
-                    self.server.mark_overview_failed(token)
+                    _debug_log(
+                        "OVERVIEW FAIL "
+                        f"({type(exc).__name__}: {exc}), falling back to "
+                        f"direct tile_url: {remote_url}"
+                    )
+                    if not (
+                        isinstance(exc, urllib.error.HTTPError)
+                        and exc.code in MISSING_TILE_HTTP_CODES
+                    ):
+                        self.server.mark_overview_failed(token)
                     fetch_url = remote_url
                     request = self._make_request(fetch_url)
                     content, content_type, status = self._fetch_remote_tile(request, fetch_url)
                 else:
                     raise
         except urllib.error.HTTPError as exc:
-            if exc.code == 404 and missing_file:
+            can_fallback = self.server.can_fallback_for_missing_tile(token, z)
+            is_missing_tile = exc.code == 404 or (
+                exc.code in (400, 403) and can_fallback
+            )
+            if is_missing_tile and missing_file:
                 try:
                     missing_file.parent.mkdir(parents=True, exist_ok=True)
                     missing_file.touch()
@@ -646,7 +776,7 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
                     pass
             if (
                 exc.code not in (403, 404)
-                or self.server.can_fallback_for_missing_tile(token, z)
+                or can_fallback
             ) and self._send_cached_overview_fallback(
                 token,
                 z,
@@ -654,11 +784,12 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
                 y,
                 f"HTTP {exc.code}",
                 remote_url,
+                fetch_remote=True,
             ):
                 return
 
-            if exc.code == 404:
-                self._send_empty_tile("HTTP 404", remote_url)
+            if is_missing_tile:
+                self._send_empty_tile(f"HTTP {exc.code}", remote_url)
             else:
                 self._send_temporary_error(f"HTTP {exc.code}", remote_url)
             return
@@ -670,6 +801,7 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
                 y,
                 type(exc).__name__,
                 remote_url,
+                fetch_remote=True,
             ):
                 return
             self._send_temporary_error(f"{type(exc).__name__}: {exc}", remote_url)
@@ -706,6 +838,8 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
         self._send_tile(content, SUCCESS_CACHE_SECONDS, content_type)
 
     def _make_request(self, url):
+        if not _is_allowed_remote_url(url):
+            raise ValueError("OldMaps tile proxy only accepts HTTP(S) URLs")
         return urllib.request.Request(
             url,
             headers={
@@ -720,7 +854,10 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
         last_error = None
         for attempt in range(RETRY_COUNT + 1):
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with urllib.request.urlopen(  # nosec B310
+                    request,
+                    timeout=timeout,
+                ) as response:
                     content = response.read()
                     content_type = response.headers.get("Content-Type") or "image/png"
                     status = getattr(response, "status", 200)
@@ -769,14 +906,82 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
         y,
         reason,
         remote_url,
+        fetch_remote=False,
     ):
         content = self.server.cached_overview_fallback(token, z, x, y)
+        if content is None and fetch_remote:
+            content = self._fetch_remote_overview_fallback(token, z, x, y)
         if content is None:
             return False
 
         _debug_log(f"FALLBACK {reason}: {remote_url}")
         self._send_temporary_tile(content)
         return True
+
+    def _fetch_remote_overview_fallback(self, token, z, x, y):
+        for (
+            ancestor_z,
+            ancestor_x,
+            ancestor_y,
+            zoom_delta,
+            ancestor_url,
+        ) in self.server.overview_fallback_candidates(token, z, x, y):
+            content = self.server._cached_tile(
+                token,
+                ancestor_z,
+                ancestor_x,
+                ancestor_y,
+            )
+            if content is None:
+                try:
+                    request = self._make_request(ancestor_url)
+                    content, _content_type, _status = self._fetch_remote_tile(
+                        request,
+                        ancestor_url,
+                    )
+                except Exception as exc:
+                    _debug_log(
+                        "OVERVIEW FALLBACK FAIL "
+                        f"({type(exc).__name__}: {exc}): {ancestor_url}"
+                    )
+                    continue
+
+                cache_file = _tile_cache_path(
+                    token,
+                    ancestor_z,
+                    ancestor_x,
+                    ancestor_y,
+                )
+                if cache_file and content:
+                    try:
+                        cache_file.parent.mkdir(parents=True, exist_ok=True)
+                        temp_file = cache_file.with_name(
+                            f"{cache_file.name}.tmp"
+                        )
+                        temp_file.write_bytes(content)
+                        temp_file.replace(cache_file)
+                    except OSError:
+                        pass
+                if content:
+                    self.server.tile_lru.put(
+                        (
+                            token,
+                            str(ancestor_z),
+                            str(ancestor_x),
+                            str(ancestor_y),
+                        ),
+                        content,
+                    )
+
+            fallback = _crop_ancestor_tile(
+                content,
+                zoom_delta,
+                x,
+                y,
+            )
+            if fallback is not None and not _fully_transparent_tile(fallback):
+                return fallback
+        return None
 
     def _parse_tile_path(self):
         parsed = urllib.parse.urlsplit(self.path)
@@ -786,22 +991,13 @@ class _OldMapsProxyHandler(BaseHTTPRequestHandler):
 
         token, z, x, y_file = parts[1], parts[2], parts[3], parts[4]
         y = y_file.split(".", 1)[0]
-        try:
-            padding = "=" * (-len(token) % 4)
-            token_value = base64.urlsafe_b64decode(
-                (token + padding).encode("ascii")
-            ).decode("utf-8")
-        except Exception:
+        template = self.server.registered_template(token)
+        if template is None:
             return None
 
-        version_prefix = f"{TILE_PROXY_CACHE_VERSION}\n"
-        template = (
-            token_value[len(version_prefix):]
-            if token_value.startswith(version_prefix)
-            else token_value
-        )
-
         remote_url = template.replace("{z}", z).replace("{x}", x).replace("{y}", y)
+        if not _is_allowed_remote_url(remote_url):
+            return None
         return token, z, x, y, remote_url
 
     def _send_tile(self, content, max_age, content_type="image/png"):

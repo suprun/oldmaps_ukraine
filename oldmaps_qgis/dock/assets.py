@@ -29,16 +29,19 @@ from .constants import (
     REMOTE_PAGE_ICON_FILES_URL,
 )
 
+QGIS_INFO = get_enum(Qgis, "Info", "MessageLevel")
+QGIS_WARNING = get_enum(Qgis, "Warning", "MessageLevel")
+QSTANDARDPATHS_CACHE_LOCATION = get_enum(
+    QStandardPaths,
+    "CacheLocation",
+    "StandardLocation",
+)
+
 
 def remote_cache_dir():
-    try:
-        cache_location = QStandardPaths.writableLocation(
-            QStandardPaths.CacheLocation
-        )
-    except AttributeError:
-        cache_location = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.CacheLocation
-        )
+    cache_location = QStandardPaths.writableLocation(
+        QSTANDARDPATHS_CACHE_LOCATION
+    )
 
     if not cache_location:
         cache_location = tempfile.gettempdir()
@@ -377,9 +380,10 @@ class RemoteCacheMixin:
         if asset_path is not None and self._is_valid_remote_asset(asset, asset_path):
             self._on_remote_asset_available(asset, changed=False)
             QgsMessageLog.logMessage(
-                f"{asset['key']} remote update skipped ({reason}), using available asset at {asset_path}",
+                f"{asset['key']} remote refresh skipped ({reason}), "
+                f"using available asset at {asset_path}",
                 OLDMAPS_LOG_TAG,
-                Qgis.Warning,
+                QGIS_WARNING,
             )
             return True
 
@@ -547,7 +551,11 @@ class RemoteCacheMixin:
                 conn.close()
                 return self._layers_candidate_from_data({"metadata": metadata, "pages": pages}, source)
             except Exception as exc:
-                QgsMessageLog.logMessage(f"Error reading GPKG catalog from {path}: {exc}", OLDMAPS_LOG_TAG, Qgis.Warning)
+                QgsMessageLog.logMessage(
+                    f"Error reading GPKG catalog from {path}: {exc}",
+                    OLDMAPS_LOG_TAG,
+                    QGIS_WARNING,
+                )
                 return None
 
         try:
@@ -615,10 +623,7 @@ class RemoteCacheMixin:
             self._clear_all_coverage_geometries()
 
         if hasattr(self, "_coverage_layer") and self._coverage_layer is not None:
-            try:
-                del self._coverage_layer
-            except Exception:
-                pass
+            del self._coverage_layer
         self._coverage_layer = None
         self._coverage_geometry_cache = {}
         self._coverage_geometry_cache_loaded = False
@@ -629,8 +634,12 @@ class RemoteCacheMixin:
             provider = QgsProviderRegistry.instance().providerMetadata("ogr")
             if provider and hasattr(provider, "clearProviderCache"):
                 provider.clearProviderCache()
-        except Exception:
-            pass
+        except Exception as exc:
+            QgsMessageLog.logMessage(
+                f"OGR provider cache refresh skipped: {exc}",
+                OLDMAPS_LOG_TAG,
+                QGIS_INFO,
+            )
 
     def _asset_metadata_from_reply(self, asset, reply):
         etag = self._reply_header(reply, "ETag")

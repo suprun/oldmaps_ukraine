@@ -5,7 +5,11 @@ import json
 from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QTimer
 
+from ..qt_compat import get_enum
+
 from .constants import OLDMAPS_LOG_TAG
+
+QGIS_INFO = get_enum(Qgis, "Info", "MessageLevel")
 
 
 class CatalogMixin:
@@ -189,5 +193,5 @@ class CatalogMixin:
                 f"groups={len(candidate['pages'])})"
             ),
             OLDMAPS_LOG_TAG,
-            Qgis.Info,
+            QGIS_INFO,
         )

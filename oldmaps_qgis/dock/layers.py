@@ -40,10 +40,18 @@ from .constants import (
     OLDMAPS_LAYER_MIME,
     OLDMAPS_LOG_TAG,
     OLDMAPS_REFERER,
+    OLDMAPS_SOURCE_MIN_ZOOM,
     STATIC_VIEW_RE,
     WEB_MERCATOR,
     WEB_MERCATOR_INITIAL_RESOLUTION,
     WGS84,
+)
+
+QGIS_WARNING = get_enum(Qgis, "Warning", "MessageLevel")
+LAYER_TREE_USE_EMBEDDED_WIDGETS = get_enum(
+    QgsLayerTreeModel,
+    "UseEmbeddedWidgets",
+    "Flag",
 )
 
 
@@ -68,7 +76,7 @@ class LayersMixin:
                 self.iface.messageBar().pushMessage(
                     "OldMaps",
                     f"Шар уже додано в проект: {existing_layer.name()}",
-                    level=Qgis.Warning,
+                    level=QGIS_WARNING,
                     duration=5,
                 )
                 self._refresh_layer_icons()
@@ -243,7 +251,7 @@ class LayersMixin:
         try:
             layer.setExtent(extent)
         except Exception:
-            pass
+            return
 
     def _layer_extent_size(self):
         try:
@@ -393,9 +401,9 @@ class LayersMixin:
             layer_tree_view = self.iface.layerTreeView()
             model = layer_tree_view.layerTreeModel() if hasattr(layer_tree_view, "layerTreeModel") else layer_tree_view.model()
             if model is not None:
-                model.setFlag(QgsLayerTreeModel.UseEmbeddedWidgets, True)
+                model.setFlag(LAYER_TREE_USE_EMBEDDED_WIDGETS, True)
         except Exception:
-            pass
+            return
 
     def _configure_oldmaps_resampling(self, layer):
         try:
@@ -534,7 +542,7 @@ class LayersMixin:
             QgsMessageLog.logMessage(
                 f"Could not refresh OldMaps layer source for {state['name']}: {error_detail}",
                 OLDMAPS_LOG_TAG,
-                Qgis.Warning,
+                QGIS_WARNING,
             )
             return False
 
@@ -582,7 +590,7 @@ class LayersMixin:
             try:
                 self.iface.mapCanvas().refresh()
             except Exception:
-                pass
+                return source_updates, resampling_updates
 
         return source_updates, resampling_updates
 
@@ -598,7 +606,7 @@ class LayersMixin:
                 model.refreshLayerLegend(node)
             layer_tree_view.refreshLayerSymbology(layer.id())
         except Exception:
-            pass
+            return
 
     def _refresh_layer_icons(self, *args):
         self._restore_project_oldmaps_extents()
@@ -682,7 +690,7 @@ class LayersMixin:
             if node is not None:
                 layer_tree_view.scrollToLayer(layer)
         except Exception:
-            pass
+            return
 
     def _qgis_icon(self, names, fallback):
         for name in names:
@@ -847,14 +855,7 @@ class LayersMixin:
         if min_zoom is None:
             bounds = layer_data.get("bounds")
             if isinstance(bounds, dict):
-<<<<<<< HEAD
                 if self._overview_max_zoom(bounds) is not None:
-=======
-                if (
-                    LOAD_SERVER_OVERVIEW_TILES
-                    and (bounds.get("overview_tile_url") or bounds.get("overview_max_zoom"))
-                ):
->>>>>>> 743ce0b9b0d4beb9142eece746cf7031cc3003d4
                     min_zoom = MIN_TILE_ZOOM
                 else:
                     zoom = self._parse_zoom_value(bounds.get("zoom"))
@@ -862,7 +863,16 @@ class LayersMixin:
                         min_zoom = zoom
 
         if min_zoom is None:
-            min_zoom = MIN_TILE_ZOOM
+            tile_host = QUrl(
+                str(layer_data.get("tile_url") or "")
+            ).host().casefold()
+            if tile_host == "s.oldmaps.dp.ua":
+                min_zoom = min(
+                    OLDMAPS_SOURCE_MIN_ZOOM,
+                    self._layer_max_zoom(layer_data),
+                )
+            else:
+                min_zoom = MIN_TILE_ZOOM
 
         if HIDE_ADDED_LAYERS_BELOW_MIN_ZOOM:
             min_zoom = max(min_zoom, ADDED_LAYER_MIN_VISIBLE_ZOOM)
@@ -870,7 +880,7 @@ class LayersMixin:
         return min_zoom
 
     def _overview_max_zoom(self, bounds):
-        if not LOAD_SUPABASE_OVERVIEW_TILES or not isinstance(bounds, dict):
+        if not LOAD_SERVER_OVERVIEW_TILES or not isinstance(bounds, dict):
             return None
 
         overview_url = str(bounds.get("overview_tile_url") or "").strip()
@@ -987,7 +997,7 @@ class LayersMixin:
             canvas.setExtent(target_extent)
             canvas.refresh()
         except Exception:
-            pass
+            return
 
     def _restore_layer_and_canvas_view(self, layer, view):
         self._restore_oldmaps_layer_extent(layer)

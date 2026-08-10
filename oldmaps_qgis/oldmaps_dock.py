@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from qgis.core import QgsProject, QgsSettings
+from qgis.core import Qgis, QgsMessageLog, QgsProject, QgsSettings
 from qgis.PyQt.QtCore import QEvent, QSize, QTimer, Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtNetwork import QNetworkAccessManager
@@ -40,7 +40,9 @@ from .dock.catalog import CatalogMixin
 from .dock.constants import *  # noqa: F401,F403
 from .dock.constants import (
     LINK_ICON_PATH,
+    LOCK_VIEW_SETTING_KEY,
     NO_DUPLICATES_SETTING_KEY,
+    OLDMAPS_LOG_TAG,
     OLDMAPS_LAYER_MIME,
     PLUGIN_DIR,
 )
@@ -48,6 +50,8 @@ from .dock.coverage import CoverageMixin, OldMapsCoverageClickTool
 from .dock.help import HelpMixin
 from .dock.layers import LayersMixin
 from .dock.tree import OldMapsLayerTreeView, TreeMixin
+
+QGIS_INFO = get_enum(Qgis, "Info", "MessageLevel")
 
 
 class OldMapsDockWidget(
@@ -560,8 +564,12 @@ class OldMapsDockWidget(
                 target.setAcceptDrops(True)
                 target.installEventFilter(self)
                 self._canvas_drop_targets.append(target)
-            except Exception:
-                pass
+            except Exception as exc:
+                QgsMessageLog.logMessage(
+                    f"Canvas drop handler installation skipped: {exc}",
+                    OLDMAPS_LOG_TAG,
+                    QGIS_INFO,
+                )
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "zoom_icon_button", None) and event.type() in (

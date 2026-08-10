@@ -43,6 +43,7 @@ COVERAGE_HIGHLIGHT_WIDTH = 3
 COVERAGE_CLICK_MARKER_COLOR = QColor(255, 23, 68, 255)
 COVERAGE_CLICK_MARKER_ICON_SIZE = 24
 COVERAGE_CLICK_MARKER_PEN_WIDTH = 4
+QGIS_INFO = get_enum(Qgis, "Info", "MessageLevel")
 
 
 def _set_canvas_item_z_value(item, z_value):
@@ -53,19 +54,23 @@ def _set_canvas_item_z_value(item, z_value):
     try:
         set_z_value(z_value)
     except Exception:
-        pass
+        return False
+    return True
 
 
 def _refresh_canvas_overlay(canvas):
+    scene_refreshed = True
     try:
         canvas.scene().update()
     except Exception:
-        pass
+        scene_refreshed = False
 
+    viewport_refreshed = True
     try:
         canvas.viewport().update()
     except Exception:
-        pass
+        viewport_refreshed = False
+    return scene_refreshed or viewport_refreshed
 
 
 class OldMapsCoverageClickTool(QgsMapTool):
@@ -327,7 +332,7 @@ class CoverageMixin:
         self.iface.messageBar().pushMessage(
             "OldMaps",
             self.coverage_status_label_text,
-            level=Qgis.Info,
+            level=QGIS_INFO,
             duration=4,
         )
 

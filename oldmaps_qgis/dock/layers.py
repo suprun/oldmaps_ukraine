@@ -82,6 +82,15 @@ class LayersMixin:
                 self._refresh_layer_icons()
                 return
 
+        project = QgsProject.instance()
+        if not project.crs().isValid():
+            project.setCrs(WEB_MERCATOR)  # Автоматично встановити EPSG:3857 для порожнього проекту
+            if hasattr(self, "iface") and self.iface and hasattr(self.iface, "mapCanvas"):
+                try:
+                    self.iface.mapCanvas().setDestinationCrs(WEB_MERCATOR)
+                except Exception:
+                    pass
+
         lock_view = (
             hasattr(self, "lock_view_action")
             and self.lock_view_action.isChecked()
@@ -430,13 +439,23 @@ class LayersMixin:
             except Exception:
                 server_properties = None
 
-        if server_properties is not None:
-            return (
-                server_properties.attribution(),
-                server_properties.attributionUrl(),
-            )
+        if server_properties is not None and hasattr(server_properties, "attribution"):
+            try:
+                attribution = server_properties.attribution()
+                attribution_url = (
+                    server_properties.attributionUrl()
+                    if hasattr(server_properties, "attributionUrl")
+                    else ""
+                )
+                return attribution, attribution_url
+            except Exception:
+                pass
 
-        return layer.attribution(), layer.attributionUrl()
+        attribution = layer.attribution() if hasattr(layer, "attribution") else ""
+        attribution_url = (
+            layer.attributionUrl() if hasattr(layer, "attributionUrl") else ""
+        )
+        return attribution, attribution_url
 
     def _set_oldmaps_layer_attribution(self, layer, attribution, attribution_url):
         server_properties = None
@@ -446,13 +465,25 @@ class LayersMixin:
             except Exception:
                 server_properties = None
 
-        if server_properties is not None:
-            server_properties.setAttribution(attribution)
-            server_properties.setAttributionUrl(attribution_url)
-            return
+        if server_properties is not None and hasattr(server_properties, "setAttribution"):
+            try:
+                server_properties.setAttribution(attribution)
+                if hasattr(server_properties, "setAttributionUrl"):
+                    server_properties.setAttributionUrl(attribution_url)
+                return
+            except Exception:
+                pass
 
-        layer.setAttribution(attribution)
-        layer.setAttributionUrl(attribution_url)
+        if hasattr(layer, "setAttribution"):
+            try:
+                layer.setAttribution(attribution)
+            except Exception:
+                pass
+        if hasattr(layer, "setAttributionUrl"):
+            try:
+                layer.setAttributionUrl(attribution_url)
+            except Exception:
+                pass
 
     def _capture_oldmaps_layer_state(self, layer):
         renderer = layer.renderer()

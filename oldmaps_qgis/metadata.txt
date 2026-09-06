@@ -1,7 +1,7 @@
 [general]
 name=OldMaps for QGIS
 description=Catalog of historical maps from OldMaps.com.ua with selected XYZ raster layers for QGIS — Каталог історичних карт OldMaps.com.ua з додаванням вибраних XYZ-шарів у QGIS.
-version=0.1.0.138
+version=0.1.0.140
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
 author=suprun
